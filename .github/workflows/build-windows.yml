@@ -1,0 +1,89 @@
+name: Build Windows PC app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      # Repo của tài khoản này dùng hash SHA-256 nên actions/checkout
+      # không fetch được; tải mã nguồn dạng zip qua GitHub API thay thế.
+      - name: Lấy mã nguồn
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "github-actions" }
+          Invoke-WebRequest -Uri "https://api.github.com/repos/${{ github.repository }}/zipball/${{ github.ref_name }}" -Headers $headers -OutFile source.zip
+          Expand-Archive source.zip -DestinationPath extracted
+          $inner = Get-ChildItem extracted | Select-Object -First 1
+          Get-ChildItem $inner.FullName -Force | Move-Item -Destination . -Force
+
+      - name: Cài Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cài PyInstaller và Pillow
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller pillow
+
+      - name: Kiểm thử logic
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Tạo icon
+        shell: pwsh
+        run: python tools/make_icon.py
+
+      - name: Đóng gói DonRacAnToan.exe
+        shell: pwsh
+        run: pyinstaller --noconfirm DonRacAnToan.spec
+
+      - name: Cài Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { throw "Không tìm thấy ISCC.exe" }
+          Write-Host "ISCC: $iscc"
+
+      - name: Biên dịch bộ cài
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+          if (-not (Test-Path "Output\DonRacAnToan-Setup.exe")) {
+            throw "Không tạo được Output\DonRacAnToan-Setup.exe"
+          }
+
+      - name: Tải bộ cài lên artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DonRacAnToan-Setup
+          path: Output/DonRacAnToan-Setup.exe
+          if-no-files-found: error
+
+      - name: Phát hành bản pc-latest
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "pc-latest"
+          gh release view $tag --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo "${{ github.repository }}" --title "Dọn Rác An Toàn - bản PC" --notes "Bộ cài Windows: tải DonRacAnToan-Setup.exe rồi chạy. Cài xong có biểu tượng ngoài Desktop."
+          }
+          gh release upload $tag --repo "${{ github.repository }}" "Output\DonRacAnToan-Setup.exe" --clobber
